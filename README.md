@@ -1,47 +1,36 @@
 # WWF War Zone Enhanced
 
-An unofficial Windows x64 recompilation project for **WWF War Zone, USA Rev 1
-(SLUS-00495)**. Supply your own original two-track CUE/BIN disc dump.
-OpenBIOS is included; a retail PlayStation BIOS is not required.
+Step back into the ring with **WWF War Zone Enhanced**, an unofficial Windows version of the PlayStation classic built with PSXRecomp.
 
-## Play the Windows preview
+This preview supports **WWF War Zone USA Rev 1 (SLUS-00495)**. Bring your own original CUE/BIN disc image; OpenBIOS is included, so you don't need a retail PlayStation BIOS.
 
-1. Download the Windows ZIP from Releases and extract the entire folder.
-2. Run `WWF_War_Zone_Enhanced.exe`.
-3. Select the USA Rev 1 CUE and choose **Play**. Keep its referenced BIN tracks
-   together. Other revisions are not supported.
+## Get started
 
-The preview starts with OpenGL, original timing, 4:3 and native internal resolution.
-Use Settings for controls, display and hotkeys, and Mods for optional enhancements.
-Keep the EXE together with its bundled files. Store the extracted folder somewhere
-you can write settings and saves.
+1. Download the **Windows x64 ZIP** from [Releases](https://github.com/pharmerdan/wwf-war-zone-enhanced/releases).
+2. Extract the entire ZIP into a folder where you can save settings and game progress.
+3. Open `WWF_War_Zone_Enhanced.exe`.
+4. Select your USA Rev 1 **CUE** file, then choose **Play**. Keep both BIN tracks alongside the CUE.
 
-## Features
+Keep the executable and its bundled files together. The game starts in 4:3 at native resolution, with OpenGL selected by default. You can adjust your display, controls and shortcuts in **Settings**, or explore optional enhancements in **Mods**.
 
-- Resizable launcher and cheat editor, with reflowed dashboard and hotkeys.
-- Controller bindings and emulator shortcuts on separate pages.
-- F1/F10 mouse-operated settings and cheats on OpenGL.
-- Independent Infinite Health and Max Move Damage switches for Players 1–4.
-- Custom GameShark codes and profiles, bonus wrestler unlock and match-time cheat.
-- Smooth 60/120 presentation through interpolation at original gameplay timing.
-- Memory cards and save states; F7 opens the save-state menu.
+## What's included
 
-Infinite Health replenishes the green Power Meter. Max Move Damage fills the lower
-meter and boosts validated queued strikes. Actual four-player play, extended
-grapples and complete match coverage still need further testing.
+- A resizable launcher with easy access to settings, mods and cheats.
+- Separate pages for controller bindings and emulator shortcuts.
+- Mouse support in the F1/F10 settings menus and cheat editor.
+- Custom GameShark codes, saved cheat profiles, bonus wrestler unlocks and a match-time cheat.
+- Memory cards and save states, with **F7** opening the save-state menu.
 
-**Native 60 FPS combat is experimental and is not exposed in this preview.**
-Vulkan is experimental. The mouse/editor changes were qualified on OpenGL.
-Small windows and long user-created lists retain scrolling so controls stay
-accessible. The executable is unsigned.
+## About this preview
 
-## Build and source
+The project is still in development. Four-player matches, extended grapples and full-match coverage need further testing. The Windows executable is unsigned.
 
-See [BUILDING.md](BUILDING.md). This repository includes project sources and
-patches against pinned upstream PSXRecomp and recomp-ui revisions. Generated
-retail game C and original disc files are excluded. Dependency patches reproduce
-the integration and launcher changes used by the tested executable.
+## Build from source
 
-See [LICENSES.md](LICENSES.md) for component terms. No licence to the original
-game code, assets or trademarks is granted by the framework licences. This project
-is unofficial and is not affiliated with the game or platform rights holders.
+See [BUILDING.md](BUILDING.md) for setup and build instructions. The repository includes the project source and patches for pinned versions of PSXRecomp and recomp-ui. Original disc files and generated game code are excluded.
+
+## Credits and licences
+
+Built on [PSXRecomp](https://github.com/RetroPorting/PSXRecomp) and recomp-ui, with OpenBIOS included. See [LICENSES.md](LICENSES.md) for component licences and acknowledgements.
+
+This is an unofficial fan project, unaffiliated with the game or platform rights holders. Component licences do not grant rights to the original game code, assets or trademarks.
