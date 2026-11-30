@@ -1,0 +1,46 @@
+format_version = 11
+id = "wwfwarzone.presentation.widescreen"
+version = "1.0.0"
+name = "Widescreen"
+description = "Expands the in-ring view at the selected aspect ratio. Menus and videos use their original framing."
+resolver = "declarative"
+save_compatibility = "shared"
+
+[[target]]
+game_id = "SLUS-00495"
+
+[[feature]]
+id = "widescreen"
+name = "Widescreen"
+description = "Choose a fixed aspect ratio for the match camera. Relaunch the game to apply changes."
+group = "Visual"
+default_enabled = true
+quick = true
+
+[[option]]
+feature = "widescreen"
+id = "aspect"
+label = "Aspect ratio"
+type = "choice"
+default = "4:3"
+
+[[option.choice]]
+value = "4:3"
+label = "4:3 (Original)"
+
+[[option.choice]]
+value = "16:9"
+label = "16:9"
+
+[[option.choice]]
+value = "21:9"
+label = "21:9"
+
+[[option.choice]]
+value = "32:9"
+label = "32:9"
+
+[[plugin]]
+feature = "widescreen"
+id = "wwfwarzone.widescreen"
+netplay = "host_only"

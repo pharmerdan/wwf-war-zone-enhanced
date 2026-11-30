@@ -1,0 +1,365 @@
+--- a/src/common/launcher_ng_capi.c
++++ b/src/common/launcher_ng_capi.c
+@@ -188,6 +188,10 @@
+ 
+     char window_size_path[1024] = {0};
+     int window_width = 1100, window_height = 880;
++#ifdef WWF_PROMPT5
++    window_width = 1280;
++    window_height = 960;
++#endif
+     if (game && launcher_window_size_path(game->config_path, window_size_path,
+                                           sizeof(window_size_path)))
+         launcher_window_size_load(window_size_path, &window_width, &window_height);
+--- a/src/common/backends/imgui/launcher_imgui.cpp
++++ b/src/common/backends/imgui/launcher_imgui.cpp
+@@ -1819,7 +1819,11 @@
+     ImGui::TextUnformatted(ui_text(k));
+     ImGui::PopStyleColor();
+     ImGui::TableNextColumn();
++#ifdef WWF_PROMPT5
++    ImGui::TextWrapped("%s", v);
++#else
+     ImGui::TextUnformatted(v);
++#endif
+     ImGui::TableNextColumn();
+     if (show_mark) state_mark(ok, th);
+ }
+@@ -2903,6 +2907,11 @@
+ // Fixed logical width for dashboard player / memcard cards. Extra horizontal
+ // space adds more columns instead of stretching each card.
+ static float dash_card_width(float availw, float gap, int count) {
++#ifdef WWF_PROMPT5
++    if (count < 1) count = 1;
++    const int cols = std::clamp(static_cast<int>((availw + gap) / (px(230) + gap)), 1, count);
++    return (availw - gap * (cols - 1)) / cols;
++#else
+     const float pref = px(300.0f);
+     if (count < 1) count = 1;
+     int cols = (int)((availw + gap) / (pref + gap));
+@@ -2911,6 +2920,7 @@
+     float cardw = pref;
+     if (cols == 1 && availw < pref) cardw = availw;  // narrow: shrink to fit
+     return cardw;
++#endif
+ }
+ 
+ static int dash_card_columns(float availw, float gap, float cardw, int count) {
+@@ -3826,6 +3836,11 @@
+ 
+     if (logical_w >= 820) {
+         const float gap = px(th.spacing_md);
++#ifdef WWF_PROMPT5
++        const float game_w = px(logical_w >= 1200 ? 360.0f : 300.0f);
++#else
++        const float game_w = px(400);
++#endif
+         // When a WIDE panel (save) follows this row, the columns must hug
+         // their own content (AutoResizeY) instead of stretching to fill the
+         // whole scrollable "body" — otherwise there's never any room left
+@@ -3847,10 +3862,15 @@
+             // even Browse/New pad) are never clipped by a boxart-height cap.
+             // Multitap (3+): fill to footer and scroll controllers when they
+             // would crush the save band.
++#ifdef WWF_PROMPT5
++            // Player tabs already show a single controller, even with multitap.
++            const bool many_players = false;
++#else
+             const bool many_players = launcher_model_visible_player_count(m) > 2;
++#endif
+             if (game_p) {
+                 g_game_fill_h = false;
+-                begin_container("dash_l", ImVec2(px(400), 0), ImGuiChildFlags_AutoResizeY);
++                begin_container("dash_l", ImVec2(game_w, 0), ImGuiChildFlags_AutoResizeY);
+                 game_p->draw(m, &th);
+                 end_container();
+             }
+@@ -3909,7 +3929,7 @@
+             // save nor a pak panel.
+             if (game_p) {
+                 g_game_fill_h = true;
+-                begin_container("dash_l", ImVec2(px(400), 0), ImGuiChildFlags_None);
++                begin_container("dash_l", ImVec2(game_w, 0), ImGuiChildFlags_None);
+                 game_p->draw(m, &th);
+                 end_container();
+             }
+@@ -4818,8 +4838,15 @@
+ // Audio module adapter — same AutoResizeY-vs-fixed-row_h sizing pattern as
+ // panel_video_draw, decided from the same "deep" predicate draw_settings used
+ // to compute inline.
++static bool audio_card_grows(const LauncherModel* m) {
++#ifdef WWF_PROMPT5
++    return true;
++#else
++    return m->has_spu_hq || m->num_languages > 0 || m->num_audio_devices > 0;
++#endif
++}
+ void panel_audio_draw(LauncherModel* m, const LauncherTheme* th) {
+-    const bool deep_audio = m->has_spu_hq || m->num_languages > 0 || m->num_audio_devices > 0;   /* deadzone moved to controller card */
++    const bool deep_audio = audio_card_grows(m);
+     if (deep_audio || !g_settings_two_col) {
+         if (begin_panel("audio", 0, false)) draw_audio_controls(m, *th);
+         end_panel();
+@@ -5313,12 +5340,16 @@
+     g_settings_two_col = two_col;   // read by panel_video_draw/panel_audio_draw
+ 
+     const bool deep_display = video_card_grows(m);   // superset of any_deep_display: folds in NES + widescreen (N64 covered too)
+-    const bool deep_audio   = m->has_spu_hq || m->num_languages > 0 || m->num_audio_devices > 0;   /* deadzone moved to controller card */
++    const bool deep_audio = audio_card_grows(m);
+ 
+     const LauncherPanel* video_p   = find_composed(prof->panels_settings, "video", m);
+     const LauncherPanel* audio_p   = find_composed(prof->panels_settings, "audio", m);
+     const LauncherPanel* hotkeys_p = find_composed(prof->panels_settings, "hotkeys", m);
++#ifdef WWF_PROMPT5
++    const bool psx_settings = false; // Hotkeys fill the space below both columns.
++#else
+     const bool psx_settings = prof && prof->id && std::strcmp(prof->id, "psx") == 0;
++#endif
+ 
+     // Left content edge in SCREEN space — where DISPLAY starts and where any
+     // full-width content (HOTKEYS) below both columns must resume.
+@@ -6360,8 +6391,21 @@
+                     float w = ImGui::CalcTextSize(spec.buttons[i].label).x + px(20.0f);
+                     if (w > label_col_w) label_col_w = w;
+                 }
++                const float chip_gap = px(6.0f);
++#ifdef WWF_PROMPT5
++                const float available = ImGui::GetContentRegionAvail().x;
++                const float minimum_cell = label_col_w + px(160) + chip_gap + px(24);
++                const int bind_cols = std::clamp(static_cast<int>(available / minimum_cell), 1,
++                                                 LNG_PSX_GAMEPAD_BIND_COLS);
++                const int bind_rows = (LNG_PSX_PAD_BUTTON_COUNT + bind_cols - 1) / bind_cols;
++                const float cell_available = available / bind_cols - ImGui::GetStyle().CellPadding.x * 2;
++                const float chip_w = std::min(px(112),
++                    (cell_available - label_col_w - chip_gap - px(16)) * .5f);
++#else
++                const int bind_cols = LNG_PSX_GAMEPAD_BIND_COLS;
++                const int bind_rows = LNG_PSX_GAMEPAD_BIND_ROWS;
+                 const float chip_w = px(112.0f);
+-                const float chip_gap = px(6.0f);
++#endif
+                 // Duplicate-bind detection across this player's table, both
+                 // slots. Duplicates stay ALLOWED (one key on two inputs is a
+                 // legitimate choice); the warn colour just makes an accidental
+@@ -6376,14 +6420,18 @@
+                     return n;
+                 };
+                 const float cell_w = label_col_w + 2.0f * chip_w + chip_gap + px(16.0f);
+-                if (ImGui::BeginTable("psx_key_binds", LNG_PSX_GAMEPAD_BIND_COLS,
++                if (ImGui::BeginTable("psx_key_binds", bind_cols,
+                                       ImGuiTableFlags_SizingFixedFit)) {
+-                    for (int c = 0; c < LNG_PSX_GAMEPAD_BIND_COLS; ++c)
++                    for (int c = 0; c < bind_cols; ++c)
+                         ImGui::TableSetupColumn(nullptr,
+                             ImGuiTableColumnFlags_WidthFixed, cell_w);
+-                    for (int row = 0; row < LNG_PSX_GAMEPAD_BIND_ROWS; ++row) {
+-                        for (int c = 0; c < LNG_PSX_GAMEPAD_BIND_COLS; ++c) {
+-                            const int order_i = c * LNG_PSX_GAMEPAD_BIND_ROWS + row;
++                    for (int row = 0; row < bind_rows; ++row) {
++                        for (int c = 0; c < bind_cols; ++c) {
++                            const int order_i = c * bind_rows + row;
++                            if (order_i >= LNG_PSX_PAD_BUTTON_COUNT) {
++                                ImGui::TableNextColumn();
++                                continue;
++                            }
+                             const int b = kPsxGamepadBindOrder[order_i];
+                             ImGui::TableNextColumn();
+                             ImGui::PushID(b);
+@@ -6892,11 +6940,13 @@
+ 
+     /* Named host actions stand on their own; see the note in
+      * draw_assist_binding_editor. */
++#ifndef WWF_PROMPT5
+     if (m->assist_binding_count > 0 && m->assist_binding_labels) {
+         if (begin_panel("cfg_assist_binds", 0)) {
+             draw_controller_assist_shortcuts(m, th);
+         } end_panel();
+     }
++#endif
+ }
+ 
+ void panel_controller_config_draw(LauncherModel* m, const LauncherTheme* th) {
+@@ -6911,7 +6961,23 @@
+ void draw_controller(LauncherModel* m, const LauncherTheme& th) {
+     const SystemProfile* prof = (const SystemProfile*)m->profile;
+     const LauncherPanel* p = find_composed(prof->panels_controller, "controller_config", m);
++#ifdef WWF_PROMPT5
++    if (ImGui::BeginTabBar("Controller pages")) {
++        if (ImGui::BeginTabItem("Player controls")) {
++            if (p) p->draw(m, &th);
++            ImGui::EndTabItem();
++        }
++        if (ImGui::BeginTabItem("Emulator shortcuts")) {
++            if (begin_panel("cfg_assist_binds", 0))
++                draw_controller_assist_shortcuts(m, th);
++            end_panel();
++            ImGui::EndTabItem();
++        }
++        ImGui::EndTabBar();
++    }
++#else
+     if (p) p->draw(m, &th);
++#endif
+ }
+ 
+ const RecompLauncherCNetplayCallbacks* np_cb(LauncherModel* m) {
+@@ -14679,12 +14745,19 @@
+             ImGui::SameLine(0, gap);
+             if (ImGui::Button("Cheats", ImVec2(w, px(34)))) ImGui::OpenPopup("War Zone Cheats");
+             const ImVec2 display = ImGui::GetIO().DisplaySize;
+-            ImGui::SetNextWindowSize(ImVec2(std::min(px(620), display.x * .92f),
+-                                           std::min(px(750), display.y * .92f)), ImGuiCond_Appearing);
++            ImGui::SetNextWindowPos(ImVec2(display.x * .5f, display.y * .5f),
++                                    ImGuiCond_Appearing, ImVec2(.5f, .5f));
++            ImGui::SetNextWindowSize(ImVec2(std::min(px(1000), display.x * .94f),
++                                           std::min(px(760), display.y * .94f)), ImGuiCond_Appearing);
++            ImGui::SetNextWindowSizeConstraints(ImVec2(std::min(px(620), display.x * .94f),
++                                                       std::min(px(480), display.y * .94f)),
++                                               ImVec2(display.x * .98f, display.y * .98f));
+             ImGui::PushStyleColor(ImGuiCol_TitleBgActive, col(th.accent_dim));
+             ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg, ImVec4(0, 0, 0, .68f));
+             if (ImGui::BeginPopupModal("War Zone Cheats")) {
+                 if (ImGui::Button("Close")) ImGui::CloseCurrentPopup();
++                if (ImGui::IsKeyPressed(ImGuiKey_Escape) && !ImGui::GetIO().WantTextInput)
++                    ImGui::CloseCurrentPopup();
+                 wwf_cheats_draw();
+                 ImGui::EndPopup();
+             }
+@@ -14768,7 +14841,11 @@
+ 
+     // Body: fixed-height child that scrolls when content overflows, so nothing
+     // is ever clipped out of reach. The footer below stays fixed (in the fold).
++#ifdef WWF_PROMPT5
++    const float footer_h = px(80.0f);
++#else
+     const float footer_h = px(92.0f);   // divider + clearance + CTA + its glow
++#endif
+     float body_h = ImGui::GetContentRegionAvail().y - footer_h;
+     if (body_h < px(80.0f)) body_h = px(80.0f);
+     begin_container("body", ImVec2(0, body_h));
+--- a/src/consoles/psx/psx_menu_provider_imgui.cpp
++++ b/src/consoles/psx/psx_menu_provider_imgui.cpp
+@@ -26,6 +26,7 @@
+ 
+ #include <cfloat>
+ #include <cstdint>
++#include <algorithm>
+ 
+ namespace rui_psx {
+ namespace {
+@@ -37,6 +38,7 @@
+ #ifdef WWF_PROMPT5
+ bool g_cheats = false;
+ bool g_platform_ready = false;
++bool g_pointer_navigation = false;
+ #endif
+ 
+ #if defined(LNG_SDL3)
+@@ -91,13 +93,25 @@
+ #endif
+     }
+ #ifdef WWF_PROMPT5
+-    if (open && g_cheats) {
+-        if (g_platform_ready) {
++    // The settings pages and the cheat editor share the same ImGui context.
++    // Forward pointer/window events for both; model navigation still owns
++    // ordinary settings keys so Enter cannot activate a second cursor.
++    if (open && g_platform_ready) {
++        const bool editor_input = g_cheats || recomp_runtime_ui_wants_text_input(ui);
++        const bool pointer_input = e.type == SDL_EVENT_MOUSE_MOTION ||
++            e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP ||
++            e.type == SDL_EVENT_MOUSE_WHEEL;
++        const bool window_input = e.type >= SDL_EVENT_WINDOW_FIRST && e.type <= SDL_EVENT_WINDOW_LAST;
++        if (pointer_input) g_pointer_navigation = true;
++        if (editor_input && e.type == SDL_EVENT_KEY_DOWN) g_pointer_navigation = false;
++        if (editor_input || pointer_input || window_input) {
+             ImGuiContext *before = ImGui::GetCurrentContext();
+             ImGui::SetCurrentContext(g_ctx);
+             ImGui_ImplSDL3_ProcessEvent(&e);
+             ImGui::SetCurrentContext(before);
+         }
++    }
++    if (open && (g_cheats || recomp_runtime_ui_wants_text_input(ui))) {
+         switch (e.type) {
+         case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP: case SDL_EVENT_TEXT_INPUT:
+         case SDL_EVENT_GAMEPAD_BUTTON_DOWN: case SDL_EVENT_GAMEPAD_BUTTON_UP:
+@@ -111,6 +125,9 @@
+     if (e.type == SDL_EVENT_KEY_DOWN && open) {
+         const SDL_Keycode k = e.key.key;
+         const int in = key_input((int)k);
++#ifdef WWF_PROMPT5
++        if (in >= 0) g_pointer_navigation = false;
++#endif
+         if (in >= 0) recomp_runtime_ui_handle_input(ui, (RecompRuntimeUiInput)in, 1, e.key.repeat ? 1 : 0);
+         return 1;
+     }
+@@ -136,6 +153,9 @@
+             default: break;
+             }
+             if (in >= 0) recomp_runtime_ui_handle_input(ui, (RecompRuntimeUiInput)in, 1, 0);
++#ifdef WWF_PROMPT5
++            if (in >= 0) g_pointer_navigation = false;
++#endif
+         }
+         return 1;
+     }
+@@ -169,9 +189,10 @@
+     ImGuiIO &io = ImGui::GetIO();
+     io.DisplaySize = ImVec2((float)w, (float)h);
+     io.DisplayFramebufferScale = ImVec2(1, 1);
+-    // Keyboard/controller driven: no mouse position, so hover never moves the
+-    // model's selection under the player.
++#ifndef WWF_PROMPT5
++    // Hosts without the SDL platform backend retain model-only navigation.
+     io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
++#endif
+     const uint64_t now = SDL_GetPerformanceCounter();
+     const uint64_t frequency = SDL_GetPerformanceFrequency();
+     io.DeltaTime = g_last_ns && now > g_last_ns && frequency
+@@ -179,20 +200,25 @@
+     g_last_ns = now;
+     ImGui_ImplOpenGL3_NewFrame();
+ #ifdef WWF_PROMPT5
++    if (!g_platform_ready) {
++        if (auto *window = SDL_GL_GetCurrentWindow())
++            g_platform_ready = ImGui_ImplSDL3_InitForOpenGL(window, SDL_GL_GetCurrentContext());
++    }
++    if (g_cheats) io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
++    else io.ConfigFlags &= ~(ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad);
++    if (g_platform_ready) ImGui_ImplSDL3_NewFrame();
++    // A stationary pointer must not pull selection back after a keyboard or
++    // controller navigation event. Mouse movement/clicks hand control back.
++    if (!g_pointer_navigation) io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
++#endif
++    ImGui::NewFrame();
++#ifdef WWF_PROMPT5
+     if (g_cheats) {
+-        if (!g_platform_ready) {
+-            if (auto *window = SDL_GL_GetCurrentWindow())
+-                g_platform_ready = ImGui_ImplSDL3_InitForOpenGL(window, SDL_GL_GetCurrentContext());
+-        }
+-        io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+-        if (g_platform_ready) ImGui_ImplSDL3_NewFrame();
+-    }
+-#endif
+-    ImGui::NewFrame();
+-#ifdef WWF_PROMPT5
+-    if (g_cheats) {
+-        ImGui::SetNextWindowPos(ImVec2(w * .5f, h * .5f), ImGuiCond_Always, ImVec2(.5f, .5f));
+-        ImGui::SetNextWindowSize(ImVec2(w * .8f, h * .9f), ImGuiCond_Always);
++        ImGui::SetNextWindowPos(ImVec2(w * .5f, h * .5f), ImGuiCond_Appearing, ImVec2(.5f, .5f));
++        ImGui::SetNextWindowSize(ImVec2(w * .92f, h * .9f), ImGuiCond_Appearing);
++        ImGui::SetNextWindowSizeConstraints(ImVec2(std::min(620.0f, w * .94f),
++                                                   std::min(400.0f, h * .94f)),
++                                           ImVec2(w * .98f, h * .98f));
+         ImGui::SetNextWindowBgAlpha(.97f);
+         ImGui::Begin("War Zone Cheats", nullptr, ImGuiWindowFlags_NoCollapse);
+         if (ImGui::Button("Back to settings")) cheats_screen(false);
+@@ -214,6 +240,7 @@
+ #ifdef WWF_PROMPT5
+     if (g_platform_ready) ImGui_ImplSDL3_Shutdown();
+     g_platform_ready = false;
++    g_pointer_navigation = false;
+     g_cheats = false;
+ #endif
+     if (g_gl_ready) ImGui_ImplOpenGL3_Shutdown();

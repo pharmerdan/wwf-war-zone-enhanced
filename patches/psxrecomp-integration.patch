@@ -1,0 +1,780 @@
+diff --git a/runtime/include/gpu.h b/runtime/include/gpu.h
+index f0e42cb6..312d80e7 100644
+--- a/runtime/include/gpu.h
++++ b/runtime/include/gpu.h
+@@ -33,6 +33,7 @@ void     gpu_set_power_on_video_mode(int pal);
+ 
+ /* Display presentation accessors (Phase 3). */
+ const uint16_t* gpu_get_vram(void);    /* Pointer to 1024x512 16-bit VRAM */
++uint64_t gpu_display_flip_count(void);
+ 
+ typedef struct {
+     uint32_t display_x, display_y;     /* VRAM start of display area (GP1(05h)) */
+diff --git a/runtime/include/host_keymap.h b/runtime/include/host_keymap.h
+index aa26d0db..930f7644 100644
+--- a/runtime/include/host_keymap.h
++++ b/runtime/include/host_keymap.h
+@@ -28,6 +28,8 @@ typedef enum HostKeymapAction {
+     HOST_KEYMAP_QUICK_SAVE,       /* default F5; separate from manual slots */
+     HOST_KEYMAP_QUICK_LOAD,       /* default Shift+F5 */
+     HOST_KEYMAP_ANALOG_MODE,     /* default F3: controller Analog button */
++    HOST_KEYMAP_GRAPHICS_COMPARE,
++    HOST_KEYMAP_SCREENSHOT,
+     HOST_KEYMAP_ACTION_COUNT
+ } HostKeymapAction;
+ 
+diff --git a/runtime/include/mod_plugins.h b/runtime/include/mod_plugins.h
+index 375fc836..c0feeae5 100644
+--- a/runtime/include/mod_plugins.h
++++ b/runtime/include/mod_plugins.h
+@@ -686,6 +686,9 @@ int psx_mod_set_native_vblank_rate(uint32_t frames_per_second);
+  * A value of zero follows the measured host-display refresh rate.
+  */
+ int psx_mod_set_frame_interpolation(uint32_t frames_per_second);
++/* Present as often as the GL backend has time within each stock VBlank budget.
++ * Uses repeated frames, disables driver VSync, and retains guest pacing. */
++int psx_mod_set_unlocked_presentation(void);
+ /*
+  * Choose how the OpenGL presenter combines completed frames. Linear is a
+  * full-frame crossfade. Motion-adaptive retains temporal blending for
+diff --git a/runtime/include/video_telemetry.h b/runtime/include/video_telemetry.h
+index 4b9e6cc4..853b0677 100644
+--- a/runtime/include/video_telemetry.h
++++ b/runtime/include/video_telemetry.h
+@@ -34,6 +34,7 @@ typedef struct PsxPresentCadence {
+     int valid;
+     uint32_t count, mean_us, p50_us, p95_us, p99_us, max_us, hitches;
+     double span_ms, fps;
++    double one_percent_low_fps;
+ } PsxPresentCadence;
+ /* Host API completion intervals, shared by all backends; no monitor-display
+  * guarantee. Bounded passive snapshot. reset is consumed by the presenter. */
+diff --git a/runtime/src/gpu.c b/runtime/src/gpu.c
+index 829ae838..521455fd 100644
+--- a/runtime/src/gpu.c
++++ b/runtime/src/gpu.c
+@@ -8188,12 +8188,17 @@ static void gp1_dma_direction(uint32_t val) {
+     dma_direction = val & 3;
+ }
+ 
++static uint64_t s_display_flip_count;
++uint64_t gpu_display_flip_count(void) { return s_display_flip_count; }
++
+ static void gp1_display_area_start(uint32_t val) {
+     /* GP1(05h): Start of display area in VRAM
+      * bits 0-9: X (in halfwords, 0-1023)
+      * bits 10-18: Y (0-511) */
+-    display_area_x = val & 0x3FF;
+-    display_area_y = (val >> 10) & 0x1FF;
++    const uint32_t x = val & 0x3ff, y = (val >> 10) & 0x1ff;
++    if (x != display_area_x || y != display_area_y) ++s_display_flip_count;
++    display_area_x = x;
++    display_area_y = y;
+     ws_note_display_base(display_area_x);  /* learn the display buffer set (native-wide) */
+     gpu_timeline_note(GTL_DISP_START, display_area_x, display_area_y);
+ }
+diff --git a/runtime/src/gpu_gl_renderer.c b/runtime/src/gpu_gl_renderer.c
+index aa6535bf..3e79c9af 100644
+--- a/runtime/src/gpu_gl_renderer.c
++++ b/runtime/src/gpu_gl_renderer.c
+@@ -663,6 +663,7 @@ static uint64_t      s_interp_captures = 0;
+ static int           s_interp_diag = 0;
+ static double        s_interp_host_hz = 0.0;
+ static double        s_interp_target_hz = 0.0;
++static uint64_t      s_interp_unlocked_present_ticks;
+ static double        s_interp_source_hz = 0.0;
+ static FrameInterpolationSchedule s_interp_schedule;
+ /* Blend source (psx_mod_set_frame_interpolation_source). VBLANK (0, the
+@@ -1338,7 +1339,9 @@ static void letterbox_rect(int ww, int wh, int *x, int *y, int *w, int *h);
+ static void hiw_capture_size(int sw, int sh, int force_4_3, int *cw, int *ch) {
+     int ww = 0, wh = 0, lx, ly, lw, lh;
+     *cw = sw; *ch = sh;
+-    if (!s_hiw || !s_win) return;
++    /* Repeating an image needs only its drawable pixels. Resolve the full
++     * internal target once, rather than retaining oversized history textures. */
++    if ((!s_hiw && s_interp_target_hz >= 0.0) || !s_win) return;
+     SDL_GL_GetDrawableSize(s_win, &ww, &wh);
+     if (ww < 1 || wh < 1) return;
+     if (force_4_3) letterbox_rect_aspect(ww, wh, 4, 3, &lx, &ly, &lw, &lh);
+@@ -7900,22 +7903,28 @@ static void interp_reset_history(void) {
+ void gl_renderer_set_interpolation(int enabled, double host_hz, double target_hz,
+                                    double source_hz, int blend_mode) {
+     GL_RT_SYNC("set_interpolation");
+-    double effective_hz = target_hz > 0.0 ? target_hz : host_hz;
++    const int unlocked = target_hz < 0.0;
++    double effective_hz = unlocked ? source_hz : (target_hz > 0.0 ? target_hz : host_hz);
+     if (effective_hz < source_hz) effective_hz = source_hz;
+     int active = (enabled && source_hz >= 1.0 && source_hz <= 1000.0 &&
+                   effective_hz >= source_hz && effective_hz <= 1000.0) ? 1 : 0;
+     const char *diag = getenv("PSX_GL_INTERP_DIAG");
+     s_interp_diag = diag && diag[0] && diag[0] != '0';
++    const double requested_hz = unlocked ? -1.0 : effective_hz;
+     if (active != s_interp_enabled || source_hz != s_interp_source_hz ||
+-        effective_hz != s_interp_target_hz)
++        requested_hz != s_interp_target_hz) {
+         interp_reset_history_unlocked();
++        s_interp_unlocked_present_ticks = 0;
++    }
+     s_interp_enabled = active;
+     s_interp_host_hz = host_hz;
+-    s_interp_target_hz = active ? effective_hz : 0.0;
++    s_interp_target_hz = active ? requested_hz : 0.0;
+     s_interp_source_hz = active ? source_hz : 0.0;
+     s_interp_blend_mode = blend_mode == 1 ? 1 : 0;
+     s_interp_hold = blend_mode == 2 ? 1 : 0;
+-    if (active)
++    if (active && unlocked)
++        fprintf(stdout, "psxrecomp: GL presentation unlocked (repeats latest guest frame)\n");
++    else if (active)
+         fprintf(stdout, "psxrecomp: GL temporal frame blending enabled: %.1f "
+                 "presents/s from %.3f guest frames/s on the render thread "
+                 "(%s; no motion vectors)\n",
+@@ -8136,8 +8145,11 @@ static void hold_publish_interpolated(int captured, GLuint source_fbo,
+                                       int x, int y, int w, int h,
+                                       int force_4_3, int linear) {
+ #if defined(PSX_SHARED_PRESENT_IMAGES) && PSX_SHARED_PRESENT_IMAGES
+-    if (captured == INTERP_CAPTURED) {
+-        /* interp_capture is the sole history writer. Its two callers publish
++    if (captured == INTERP_CAPTURED ||
++        (captured == INTERP_REUSED && s_interp_target_hz < 0.0)) {
++        /* Unlocked presents the retained image on a duplicate interval, so
++         * hold-last can publish that same image without a second FBO copy.
++         * interp_capture is the sole history writer. Its two callers publish
+          * here immediately, without a yield or hold consumer in between.
+          * Rotation/reallocation on the next capture is followed by the same
+          * publication; reset alone leaves storage intact. No fence or copy is
+@@ -8265,11 +8277,35 @@ static void interp_present_source_interval(void) {
+     uint64_t deadline;
+     float alpha;
+ 
++    const int unlocked = s_interp_target_hz < 0.0;
++    const double target_hz = unlocked ? s_interp_source_hz : s_interp_target_hz;
+     if (!frame_interpolation_schedule_begin_phase(
+             &s_interp_schedule, now, frequency,
+-            s_interp_source_hz, s_interp_target_hz,
++            s_interp_source_hz, target_hz,
+             s_interp_phase_lo, s_interp_phase_hi))
+         return;
++    if (unlocked) {
++        const uint64_t end = frame_interpolation_schedule_end(&s_interp_schedule);
++        /* The guest still has a stock VBlank deadline. Repeat the completed
++         * image without per-swap sleeps while another swap fits the budget. */
++        do {
++            const uint64_t start = SDL_GetPerformanceCounter();
++            latency_ring_mark(LAT_SWAP_BEGIN);
++            if (!interp_present(1.0f)) break;
++            /* Charge completed GPU work to the repeat budget. Measuring only
++             * submission let driver queues build up and block the next frame. */
++            glFinish();
++            latency_ring_mark(LAT_SWAP_END);
++            now = SDL_GetPerformanceCounter();
++            const uint64_t ticks = now - start;
++            s_interp_unlocked_present_ticks -= s_interp_unlocked_present_ticks / 8;
++            if (ticks > s_interp_unlocked_present_ticks)
++                s_interp_unlocked_present_ticks = ticks;
++        } while (now < end && end - now >
++                 s_interp_unlocked_present_ticks + frequency / 1000);
++        interp_wait_until(end, frequency);
++        return;
++    }
+     pass_apply_promotion();
+ 
+     while (frame_interpolation_schedule_next(
+@@ -8483,7 +8519,7 @@ uint32_t gl_renderer_pass_unavailable(void) {
+     GL_RT_SYNC("pass_unavailable");
+     pass_refusal_init();
+     if (!s_ctx || !s_raster_ok || !s_interp_enabled || s_interp_suspended ||
+-        s_interp_source != 1 || !(s_interp_source_hz > 0.0))
++        s_interp_source != 1 || !(s_interp_source_hz > 0.0) || s_interp_target_hz < 0.0)
+         return PSX_MOD_RENDER_PASS_NO_PRESENTER;
+     /* Dual raster (netplay CPU-authoritative VRAM) hosts passes once netplay
+      * passes are opted in: its authoritative surface is the CPU VRAM the
+diff --git a/runtime/src/host_keymap.c b/runtime/src/host_keymap.c
+index ea032a30..daa04d49 100644
+--- a/runtime/src/host_keymap.c
++++ b/runtime/src/host_keymap.c
+@@ -89,7 +89,11 @@ static void add_bind(HostKeymapAction action, int keycode, int scancode, int mod
+ 
+ static void apply_defaults(void) {
+     if (want_default(HOST_KEYMAP_ANALOG_MODE))
++#ifdef WWF_PROMPT5
++        add_bind(HOST_KEYMAP_ANALOG_MODE, (int)SDLK_F4, (int)SDL_SCANCODE_F4, 0);
++#else
+         add_bind(HOST_KEYMAP_ANALOG_MODE, (int)SDLK_F3, (int)SDL_SCANCODE_F3, 0);
++#endif
+     if (want_default(HOST_KEYMAP_FULLSCREEN)) {
+         add_bind(HOST_KEYMAP_FULLSCREEN, (int)SDLK_RETURN, (int)SDL_SCANCODE_RETURN, KMOD_ALT);
+         add_bind(HOST_KEYMAP_FULLSCREEN, (int)SDLK_f, (int)SDL_SCANCODE_F, KMOD_CTRL);
+@@ -101,7 +105,15 @@ static void apply_defaults(void) {
+     if (want_default(HOST_KEYMAP_VOLUME_DOWN))
+         add_bind(HOST_KEYMAP_VOLUME_DOWN, (int)SDLK_KP_MINUS, (int)SDL_SCANCODE_KP_MINUS, 0);
+     if (want_default(HOST_KEYMAP_DISPLAY_PERF))
++#ifdef WWF_PROMPT5
++        add_bind(HOST_KEYMAP_DISPLAY_PERF, (int)SDLK_F3, (int)SDL_SCANCODE_F3, 0);
++    if (want_default(HOST_KEYMAP_GRAPHICS_COMPARE))
++        add_bind(HOST_KEYMAP_GRAPHICS_COMPARE, (int)SDLK_F2, (int)SDL_SCANCODE_F2, 0);
++    if (want_default(HOST_KEYMAP_SCREENSHOT))
++        add_bind(HOST_KEYMAP_SCREENSHOT, (int)SDLK_F12, (int)SDL_SCANCODE_F12, 0);
++#else
+         add_bind(HOST_KEYMAP_DISPLAY_PERF, (int)SDLK_f, (int)SDL_SCANCODE_F, 0);
++#endif
+ #if defined(PSX_HAS_RBENGINE_SNAP)
+     if (want_default(HOST_KEYMAP_REWIND))
+         add_bind(HOST_KEYMAP_REWIND, (int)SDLK_F8, (int)SDL_SCANCODE_F8, 0);
+@@ -120,6 +132,9 @@ static void apply_defaults(void) {
+         /* Primary matches recomp-ui's Hotkeys page; F10 is a convenience bind. */
+         add_bind(HOST_KEYMAP_OPEN_LAUNCHER, (int)SDLK_l, (int)SDL_SCANCODE_L, KMOD_CTRL);
+         add_bind(HOST_KEYMAP_OPEN_LAUNCHER, (int)SDLK_F10, (int)SDL_SCANCODE_F10, 0);
++#ifdef WWF_PROMPT5
++        add_bind(HOST_KEYMAP_OPEN_LAUNCHER, (int)SDLK_F1, (int)SDL_SCANCODE_F1, 0);
++#endif
+     }
+     if (want_default(HOST_KEYMAP_CAPTURE_MARK))
+         add_bind(HOST_KEYMAP_CAPTURE_MARK, (int)SDLK_m, (int)SDL_SCANCODE_M, KMOD_CTRL);
+@@ -178,6 +193,8 @@ static HostKeymapAction action_for_key(const char *name) {
+     if (ieq(name, "VolumeUp")) return HOST_KEYMAP_VOLUME_UP;
+     if (ieq(name, "VolumeDown")) return HOST_KEYMAP_VOLUME_DOWN;
+     if (ieq(name, "DisplayPerf")) return HOST_KEYMAP_DISPLAY_PERF;
++    if (ieq(name, "GraphicsCompare")) return HOST_KEYMAP_GRAPHICS_COMPARE;
++    if (ieq(name, "Screenshot")) return HOST_KEYMAP_SCREENSHOT;
+     if (ieq(name, "Rewind")) return HOST_KEYMAP_REWIND;
+     if (ieq(name, "SaveStateMenu")) return HOST_KEYMAP_SAVE_STATE_MENU;
+     if (ieq(name, "QuickSave")) return HOST_KEYMAP_QUICK_SAVE;
+diff --git a/runtime/src/main.cpp b/runtime/src/main.cpp
+index 292a5b5c..c8c87194 100644
+--- a/runtime/src/main.cpp
++++ b/runtime/src/main.cpp
+@@ -45,6 +45,11 @@
+ #include "psx_rewind.h"
+ #include "psx_savestate_menu.h"
+ #include "host_osd.h"
++#ifdef WWF_PROMPT5
++#include "prompt5.h"
++#include "war_zone_cheats.h"
++#include "png_write.h"
++#endif
+ #include "local_mouse_sdl.h"
+ #include "pad_external_input.h"
+ #include "host_keymap.h"
+@@ -2008,6 +2013,12 @@ extern "C" int psx_mod_set_native_vblank_rate(
+ 
+ extern "C" int psx_mod_set_frame_interpolation(
+     uint32_t frames_per_second) {
++#ifdef WWF_PROMPT5
++    if (g_video_renderer != 1) {
++        std::fprintf(stdout, "War Zone: frame-rate enhancement needs OpenGL; retaining selected backend\n");
++        return 0;
++    }
++#endif
+     if (frames_per_second != 0 &&
+         (frames_per_second < 60 || frames_per_second > 1000)) {
+         std::fprintf(stderr,
+@@ -2041,6 +2052,13 @@ extern "C" int psx_mod_set_frame_interpolation(
+     return 1;
+ }
+ 
++extern "C" int psx_mod_set_unlocked_presentation(void) {
++    if (!psx_mod_set_frame_interpolation(0)) return 0;
++    g_frame_interpolation_fps = -1;
++    std::fprintf(stdout, "psxrecomp: mod selected unlocked presentation with stock guest pacing\n");
++    return 1;
++}
++
+ extern "C" int psx_mod_set_frame_interpolation_blend(
+     uint32_t blend_mode) {
+     if (blend_mode != PSX_MOD_FRAME_INTERPOLATION_LINEAR &&
+@@ -8708,7 +8726,7 @@ static void runtime_menu_host_loop(void) {
+     for (int i = 0; i < 6; ++i) held[i] = p1_host_button_down(nullptr, buttons[i]);
+     int chord_was = runtime_menu_chord_down();
+     while (psx_runtime_menu_is_open()) {
+-#ifndef PSX_NO_DEBUG_TOOLS
++#if !defined(PSX_NO_DEBUG_TOOLS) || defined(WWF_PROMPT5)
+         debug_server_poll();
+ #endif
+         SDL_Event ev;
+@@ -8838,7 +8856,7 @@ static void host_pause_loop(void) {
+     freeze_heartbeat_set_paused(1);
+     psx_sdl_audio_set_paused(sdl_audio_device, 1);
+     while (psx_host_pause_depth() > 0) {
+-#ifndef PSX_NO_DEBUG_TOOLS
++#if !defined(PSX_NO_DEBUG_TOOLS) || defined(WWF_PROMPT5)
+         debug_server_poll();
+ #endif
+         SDL_Event ev;
+@@ -9129,6 +9147,92 @@ static void toggle_live_pad_mode(int s) {
+                                                "Analog mode requested", 1500);
+ }
+ 
++#ifdef WWF_PROMPT5
++static std::filesystem::path s_wwf_executable_dir;
++
++static void wwf_compare_graphics() {
++    struct Look {
++        int scale, linear, filter, scanlines, geometry, screen, num, den;
++        bool dynres;
++    };
++    static Look enhanced{};
++    static bool original = false;
++    if (psx_netplay_active()) return;
++    if (!original) {
++        enhanced = {gr_scale(), g_video_aa, gr_texture_filter(), g_video_scanlines,
++                    pgxp_enabled(), g_video_screen, g_video_aspect_num, g_video_aspect_den,
++                    g_dynres.active};
++    }
++    const int target_scale = original ? enhanced.scale : 1;
++    bool scale_ok = target_scale == gr_scale();
++    if (!scale_ok && g_gl_active) {
++        const int applied = gl_renderer_set_internal_scale_live(target_scale);
++        scale_ok = applied == target_scale;
++        if (applied) g_video_scale = applied;
++    }
++    if (original && !scale_ok && g_gl_active) {
++        host_osd_push("Enhanced scale could not be restored", 2200);
++        return;
++    }
++    g_dynres.active = original && enhanced.dynres;
++    g_video_aa = original && enhanced.linear;
++    gr_set_texture_filter(original ? enhanced.filter : 0);
++    pgxp_set_enabled(original ? enhanced.geometry : 0);
++    gpu_set_screen_kind(original ? enhanced.screen : 0);
++    gl_renderer_set_scanlines(original ? enhanced.scanlines : 0, g_video_scanline_strength);
++    (void)gl_renderer_set_post_aa(original ? g_video_post_aa : 0);
++    gl_renderer_set_bloom(original && g_video_bloom);
++    gl_renderer_set_post_shader(original ? g_video_post_shader.c_str() : "");
++    g_video_aspect_num = original ? enhanced.num : 4;
++    g_video_aspect_den = original ? enhanced.den : 3;
++    gl_renderer_set_display_aspect(g_video_aspect_num, g_video_aspect_den);
++    vk_renderer_set_display_aspect(g_video_aspect_num, g_video_aspect_den);
++    g_ws_projection_mode = -1;
++    refresh_widescreen_projection();
++    original = !original;
++    host_osd_push(original ? (scale_ok ? "Original graphics" : "Original look · scale held until restart")
++                           : "Enhanced graphics", 2000);
++    std::fprintf(stdout, "War Zone: graphics comparison %s, scale %dx, aspect %d:%d\n",
++                 original ? "original" : "enhanced", gr_scale(),
++                 g_video_aspect_num, g_video_aspect_den);
++}
++
++static void wwf_capture_screenshot() {
++    const auto folder = s_wwf_executable_dir / "screenshots";
++    std::error_code ec;
++    std::filesystem::create_directories(folder, ec);
++    const auto now = std::chrono::system_clock::now().time_since_epoch();
++    const auto name = "WarZone-" + std::to_string(
++        std::chrono::duration_cast<std::chrono::milliseconds>(now).count()) + ".png";
++    const auto path = (folder / name).u8string();
++    if (!ec && g_vk_active) {
++        GpuDisplayInfo display{};
++        gpu_get_display_info(&display);
++        const auto w = std::min(display.width, 640u);
++        const auto h = std::min(display.height, 512u);
++        if (display.disabled || !w || !h) {
++            host_osd_push("Screenshot needs an active picture", 2000);
++            return;
++        }
++        if (!display.depth24) vk_renderer_sync_cpu();
++        std::vector<uint8_t> rgb(static_cast<size_t>(w) * h * 3);
++        for (unsigned y = 0; y < h; ++y) {
++            for (unsigned x = 0; x < w; ++x) {
++                auto* pixel = rgb.data() + (static_cast<size_t>(y) * w + x) * 3;
++                gpu_display_pixel_rgb(&display, x, y, pixel, pixel + 1, pixel + 2);
++            }
++        }
++        auto* file = std::fopen(path.c_str(), "wb");
++        const bool written = file && png_write_rgb(file, rgb.data(), w, h);
++        if (file) std::fclose(file);
++        host_osd_push(written ? "Vulkan guest screenshot saved" : "Screenshot could not be saved", 2000);
++        return;
++    }
++    if (ec || !psx_video_telemetry_capture(path.c_str()))
++        host_osd_push("Screenshot could not be queued", 2000);
++}
++#endif
++
+ static bool drain_host_events() {
+     SDL_Event ev;
+     while (SDL_PollEvent(&ev)) {
+@@ -9181,6 +9285,18 @@ static bool drain_host_events() {
+             const SDL_Keycode key = ev.key.keysym.sym;
+             const SDL_Scancode scancode = ev.key.keysym.scancode;
+             const int key_repeat = ev.key.repeat ? 1 : 0;
++#endif
++#ifdef WWF_PROMPT5
++            if (!key_repeat && (host_hotkey_input_focused() || g_hidden_window)) {
++                if (host_keymap_match_event(HOST_KEYMAP_GRAPHICS_COMPARE, key, scancode, mod)) {
++                    wwf_compare_graphics();
++                    continue;
++                }
++                if (host_keymap_match_event(HOST_KEYMAP_SCREENSHOT, key, scancode, mod)) {
++                    wwf_capture_screenshot();
++                    continue;
++                }
++            }
+ #endif
+             if (!key_repeat && host_hotkey_input_focused() &&
+                 host_keymap_match_event(HOST_KEYMAP_ANALOG_MODE, key, scancode, mod)) {
+@@ -9432,9 +9548,22 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
+         extern uint64_t s_frame_count;
+         const Uint64 now = SDL_GetPerformanceCounter();
+         const Uint64 frequency = SDL_GetPerformanceFrequency();
++#ifdef WWF_PROMPT5
++        static uint64_t last_flips = 0;
++        static uint32_t last_match_ticks = 0;
++        static bool match_sample_valid = false;
++        const uint64_t flips = gpu_display_flip_count();
++        uint32_t match_ticks = 0;
++        const bool have_match_ticks = wwf_match_clock(match_ticks);
++#endif
+         if (!s_fps_last_time) {
+             s_fps_last_time = now;
+             s_fps_last_frame = s_frame_count;
++#ifdef WWF_PROMPT5
++            last_flips = flips;
++            last_match_ticks = match_ticks;
++            match_sample_valid = have_match_ticks;
++#endif
+             if (sdl_window && s_fps_base_title.empty()) {
+                 const char *title = SDL_GetWindowTitle(sdl_window);
+                 if (title) s_fps_base_title = title;
+@@ -9443,6 +9572,54 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
+             const double seconds = (double)(now - s_fps_last_time) / (double)frequency;
+             const double fps = (double)(s_frame_count - s_fps_last_frame) / seconds;
+             const double speed = fps / guest_video_standard_hz();
++#ifdef WWF_PROMPT5
++            const double flip_fps = (double)(flips - last_flips) / seconds;
++            last_flips = flips;
++            const uint32_t tick_delta = match_ticks - last_match_ticks;
++            const bool have_rate = have_match_ticks && match_sample_valid && tick_delta < 1000 * seconds;
++            const double update_hz = have_rate ? tick_delta / seconds : 0.0;
++            last_match_ticks = match_ticks;
++            match_sample_valid = have_match_ticks;
++            PsxPresentCadence measured{};
++            PsxVideoTelemetry video{};
++            psx_video_telemetry_cadence(1000, 0, &measured);
++            psx_video_telemetry_snapshot(&video);
++            const char* api = video.renderer == PSX_VIDEO_VULKAN ? "Vulkan" :
++                              video.renderer == PSX_VIDEO_OPENGL ? "OpenGL" : "Software";
++            const char* mode = g_mod_native_vblank_rate ? "VBlank probe" :
++                !(g_gl_active && g_frame_interpolation) ? "Original PS1" :
++                g_frame_interpolation_fps < 0 ? "Unlocked" :
++                g_frame_interpolation_fps == 120 ? "Smooth 120" : "Smooth 60";
++            char sim[48];
++            if (have_rate)
++                std::snprintf(sim, sizeof(sim), "%.1f S %.2fx", update_hz,
++                              update_hz / wwf::builtins::stock_match_ticks_per_second);
++            else
++                std::snprintf(sim, sizeof(sim), "-- S --x");
++            char overlay[224];
++            std::snprintf(overlay, sizeof(overlay),
++                "%s %dx %s | %.1f present FPS | %.1f flips/s | %.1f VBl/s | %s | avg %.1f ms | P99 %.1f ms",
++                api, video.internal_scale, mode, measured.fps, flip_fps, fps, sim,
++                measured.mean_us / 1000.0, measured.p99_us / 1000.0);
++            if (!g_headless) {
++                char osd[64];
++                const char* short_api = video.renderer == PSX_VIDEO_OPENGL ? "GL" :
++                                        video.renderer == PSX_VIDEO_VULKAN ? "VK" : "SW";
++                const char* short_mode = g_mod_native_vblank_rate ? "PROBE" :
++                    !(g_gl_active && g_frame_interpolation) ? "PS1" :
++                    g_frame_interpolation_fps < 0 ? "UNLOCK" :
++                    g_frame_interpolation_fps == 120 ? "SM120" : "SM60";
++                std::snprintf(osd, sizeof(osd), "%s %s %.0f P %.0f R %s %.1f/%.1fms",
++                    short_api, short_mode, measured.fps, flip_fps, sim,
++                    measured.mean_us / 1000.0, measured.p99_us / 1000.0);
++                host_osd_set_status(osd);
++                const std::string title = s_fps_base_title + "  [" + overlay + "]";
++                if (sdl_window) SDL_SetWindowTitle(sdl_window, title.c_str());
++            }
++            if (const char* log = std::getenv("WWF_PERF_LOG"); log && *log == '1')
++                std::fprintf(stdout, "WWF_PERF %s\n", overlay);
++            (void)speed;
++#else
+             double display_fps = 0.0;
+             if (g_frame_interpolation && g_gl_active) {
+                 display_fps = g_frame_interpolation_fps > 0
+@@ -9482,6 +9659,7 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
+                 }
+                 host_osd_set_status(osd);
+             }
++#endif
+             if (netplay_timing_on() && s_np_timing_frames > 0) {
+                 const double invf = 1000.0 / (double)frequency;
+                 const double admit_ms =
+@@ -10745,6 +10923,23 @@ static void session_internal_resolution(void) {
+ 
+ /* ---- Live video apply (host_overlay.h P4) ------------------------------- */
+ static std::filesystem::path g_overlay_settings_path;  /* settings.toml */
++#ifdef WWF_PROMPT5
++extern "C" int wwf_saved_renderer() {
++    const auto settings = PSXRecompV4::load_user_settings(g_overlay_settings_path);
++    return settings.has_renderer ? settings.renderer : g_video_renderer;
++}
++
++extern "C" int wwf_save_renderer(int renderer) {
++    if (renderer < 0 || renderer > 2 || g_overlay_settings_path.empty()) return 0;
++#ifndef PSX_HAVE_VULKAN
++    if (renderer == 2) return 0;
++#endif
++    auto settings = PSXRecompV4::load_user_settings(g_overlay_settings_path);
++    settings.has_renderer = true;
++    settings.renderer = renderer;
++    return PSXRecompV4::save_user_settings(g_overlay_settings_path, settings);
++}
++#endif
+ static PsxHostVideoSettings g_video_boot;              /* as the session booted */
+ static bool g_video_boot_valid = false;
+ /* Live Internal resolution / Supersample. g_video_internal_res and
+@@ -11432,6 +11627,11 @@ extern "C" int psx_dynres_status_json(char *out, int cap) {
+ 
+ 
+ static void sdl_vblank_present(void) {
++#ifdef WWF_PROMPT5
++    if (fntrace_is_game_started() && !psx_netplay_active() && cdrom_has_disc() &&
++        (cdrom_disc_roster_count() == 0 || psx_disc_tray_mounted_disc() == 1))
++        wwf_cheats_vblank();
++#endif
+     sync_guest_cadence_to_video_standard();
+     NetplayVblankEpilogue ep = sdl_vblank_present_body();
+     render_thread_vblank();
+@@ -16998,9 +17198,15 @@ namespace {
+     std::string g_rui_keybinds_path;
+     std::string g_rui_config_ini_path;
+     static const char* const kPsxRendererLabels[] = {
++#ifdef WWF_PROMPT5
++        "Software (Compatibility)",
++        "OpenGL (Default)",
++        "Vulkan (Experimental)",
++#else
+         "Software",
+         "OpenGL (Recommended)",
+         "Vulkan",
++#endif
+     };
+     static const char* const kPsxHostShortcutLabels[] = {
+         "Rewind",
+@@ -17416,7 +17622,11 @@ int mh_disc_insert(int n) {
+ /* The launcher-Settings view of the in-game menu: the same rows as the
+  * pre-game launcher's Settings page. The internal resolution is not one of
+  * them: the Internal Resolution mod's option changes it live (Mods page). */
++#ifdef WWF_PROMPT5
++const char* const kOvlRenderers[] = {"Software (Compatibility)", "OpenGL (Default)", "Vulkan (Experimental)"};
++#else
+ const char* const kOvlRenderers[] = {"Software", "OpenGL", "Vulkan"};
++#endif
+ PsxHostVideoSettings ovl_video_from(const RecompLauncherCSettings& ls) {
+     PsxHostVideoSettings v;
+     mh_video_get(&v);  /* keeps fields the menu does not show */
+@@ -17521,7 +17731,9 @@ static void recomp_overlay_setup(const char* argv0, const std::string& title) {
+         return;
+ #endif
+         p = recomp_ui_psx_menu_provider();
++#ifndef WWF_PROMPT5
+         g_menu_host.default_selection = 1;
++#endif
+     }
+ #endif
+     if (!p || g_ovl_on || !g_gl_active || g_headless || (e && *e == '0')) return;
+@@ -17547,14 +17759,17 @@ extern "C" int psx_debug_menu_host_json(char* out, size_t cap) {
+     PsxHostVideoSettings v;
+     mh_video_get(&v);
+     const PsxMenuProvider* p = g_ovl ? g_ovl : psx_menu_provider();
++    const bool fallback_open = psx_runtime_menu_is_open() != 0;
+     return std::snprintf(out, cap,
+         "\"provider\":\"%s\",\"attached\":%d,\"default_selection\":%d,\"open\":%d,"
+         "\"paused\":%d,\"pause_depth\":%d,\"ui_capture\":%d,\"netplay\":%d,"
+         "\"internal_resolution\":%d,\"fullscreen\":%d,"
+         "\"render_thread\":%d,\"frame_generation\":%d,\"disc_count\":%d,\"disc_mounted\":%d",
+-        p && p->name ? p->name : "", g_ovl_on ? 1 : 0, g_menu_host.default_selection,
+-        ovl_open() ? 1 : 0, g_ovl_pause_held ? 1 : 0, psx_host_pause_depth(),
+-        psx_host_ui_capture_active(), mh_netplay_active(), v.internal_resolution,
++        p && p->name ? p->name : (fallback_open ? "framebuffer" : ""),
++        g_ovl_on ? 1 : 0, g_menu_host.default_selection,
++        ovl_open() || fallback_open ? 1 : 0, g_ovl_pause_held || fallback_open ? 1 : 0,
++        psx_host_pause_depth(), psx_host_ui_capture_active() || fallback_open ? 1 : 0,
++        mh_netplay_active(), v.internal_resolution,
+         v.fullscreen, v.render_thread, v.frame_generation, mh_disc_count(),
+         mh_disc_mounted());
+ }
+@@ -17728,6 +17943,10 @@ int main(int argc, char** argv) {
+     /* Force line-buffered output so messages appear even if killed. */
+     std::setvbuf(stdout, nullptr, _IOLBF, BUFSIZ);
+     std::setvbuf(stderr, nullptr, _IOLBF, BUFSIZ);
++#ifdef WWF_PROMPT5
++    s_wwf_executable_dir = exe_dir_from_argv(argv[0]);
++    wwf_prompt5_init(s_wwf_executable_dir);
++#endif
+     std::fprintf(stderr, "psxrecomp: main() entered\n");
+ #ifdef _WIN32
+     /* The embedded manifest's UTF-8 code page needs Windows 10 1903+. Say so
+@@ -20981,6 +21200,16 @@ session_reboot:
+         std::fprintf(stdout, "psxrecomp: SPU float-shadow enabled (verified-enhancement)\n");
+     spu_init();
+     cdrom_init(disc_path_str.empty() ? NULL : disc_path_str.c_str());
++#ifdef WWF_PROMPT5
++    if (cdrom_has_disc() && wwf_cheats_verify_disc(disc_path_str) &&
++        g_hidden_window && !net_cfg.enabled) {
++        // Local timing harness only. This probes whole-machine pacing and
++        // is deliberately separate from the player-facing presentation modes.
++        const char* probe = std::getenv("WWF_VBLANK_PROBE_HZ");
++        if (probe && (std::strcmp(probe, "60") == 0 || std::strcmp(probe, "120") == 0))
++            psx_mod_set_native_vblank_rate(std::strcmp(probe, "60") == 0 ? 60 : 120);
++    }
++#endif
+ 
+     /* A disc was requested but nothing mounted. cdrom_init() is non-fatal here
+      * (BIOS-only targets run with an empty drive on purpose), so without this
+@@ -21343,12 +21572,29 @@ session_reboot:
+      * the image scales to fill the larger window with no further distortion. */
+     int game_w = g_video_win_w, game_h = 0;
+     clamp_window_aspect(&game_w, &game_h, g_video_aspect_num, g_video_aspect_den);
+-    sdl_window = SDL_CreateWindow(
+-        window_title.c_str(),
+-        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+-        game_w, game_h,
+-        win_flags
+-    );
++    const auto create_game_window = [&](Uint32 flags) {
++        return SDL_CreateWindow(window_title.c_str(), SDL_WINDOWPOS_CENTERED,
++                                SDL_WINDOWPOS_CENTERED, game_w, game_h, flags);
++    };
++    sdl_window = create_game_window(win_flags);
++    if (g_video_renderer == 2) {
++        vk_renderer_set_present_mode(present_effective_swap_interval());
++        g_vk_active = sdl_window && vk_renderer_init_context(sdl_window);
++        if (!g_vk_active) {
++            std::fprintf(stderr, "psxrecomp: Vulkan startup failed; trying OpenGL (%s)\n",
++                         SDL_GetError());
++            vk_renderer_shutdown();
++            if (sdl_window) SDL_DestroyWindow(sdl_window);
++            g_video_renderer = 1;
++            gr_set_backend(GR_BACKEND_OPENGL);
++            gr_init(const_cast<uint16_t*>(gpu_get_vram()));
++            gr_set_scale(g_video_requested_scale);
++            gr_set_texture_filter(g_mod_texfilter < 0 ? g_video_texfilter : g_mod_texfilter);
++            configure_core_gl_context_attributes();
++            win_flags = (win_flags & ~(Uint32)SDL_WINDOW_VULKAN) | SDL_WINDOW_OPENGL;
++            sdl_window = create_game_window(win_flags);
++        }
++    }
+     if (!sdl_window) {
+         std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
+         return 1;
+@@ -21494,16 +21740,9 @@ session_reboot:
+                                       g_frame_interpolation_blend);
+         gl_renderer_set_interpolation_source(g_frame_interpolation_source);
+     }
+-    /* Vulkan backend: create the instance/device/swapchain on the
+-     * SDL_WINDOW_VULKAN window. On failure, fall back to software (vkb_init
+-     * already initialized the software renderer on the shared VRAM array). */
+-    if (g_video_renderer == 2) {
+-        vk_renderer_set_present_mode(present_effective_swap_interval());
+-        g_vk_active = (vk_renderer_init_context(sdl_window) != 0);
+-        if (!g_vk_active) gr_set_backend(GR_BACKEND_SOFTWARE);
+-        if (!netplay_cpu_auth_gpu())
+-            g_video_scale = gr_scale();
+-    }
++    if (g_vk_active && !netplay_cpu_auth_gpu()) g_video_scale = gr_scale();
++    std::fprintf(stdout, "War Zone: active renderer %s, internal scale %dx\n",
++                 g_vk_active ? "Vulkan" : g_gl_active ? "OpenGL" : "Software", gr_scale());
+     latency_ring_set_backend(g_vk_active ? "vulkan" : g_gl_active ? "opengl" : "software");
+     latency_ring_set_present_mode(present_effective_swap_interval());
+     /* Title bar shows the clean game title (set at window creation); the active
+diff --git a/runtime/src/psx_runtime_menu.c b/runtime/src/psx_runtime_menu.c
+index c6a20ee3..b192960d 100644
+--- a/runtime/src/psx_runtime_menu.c
++++ b/runtime/src/psx_runtime_menu.c
+@@ -6,6 +6,16 @@
+ 
+ #if defined(RECOMP_LAUNCHER)
+ #include "recomp_runtime_ui.h"
++#ifdef WWF_PROMPT5
++extern int wwf_saved_renderer(void);
++extern int wwf_save_renderer(int renderer);
++extern int wwf_cheats_session_enabled(void);
++extern void wwf_cheats_set_session_enabled(int enabled);
++static const char* const s_renderers[] = {
++    "Software (Compatibility)", "OpenGL (Default)", "Vulkan (Experimental)"
++};
++static const int s_renderer_values[] = {0, 1, 2};
++#endif
+ static RecompRuntimeUi *s_ui;
+ static int s_disc, s_fallback_enabled = 1;
+ static char s_status[128];
+@@ -17,6 +27,12 @@ static RecompRuntimeUiItem s_items[] = {
+      RECOMP_RUNTIME_UI_ACTION, 0, 0, 0, NULL, 0, NULL},
+     {"system.resume", "Game", "Resume", "Return to your game without changing discs.",
+      RECOMP_RUNTIME_UI_ACTION, 0, 0, 0, NULL, 0, NULL},
++#ifdef WWF_PROMPT5
++    {"graphics.renderer", "Graphics", "Rendering Backend", "Restart required to switch graphics API.",
++     RECOMP_RUNTIME_UI_CHOICE, 0, 2, 1, s_renderers, 3, s_renderer_values},
++    {"wwf.cheats", "Cheats", "Run active profile", "Live for this session. Edit codes in the launcher.",
++     RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, NULL, 0, NULL},
++#endif
+ };
+ static int enabled(void *ctx, const RecompRuntimeUiItem *item) {
+     (void)ctx;
+@@ -24,7 +40,13 @@ static int enabled(void *ctx, const RecompRuntimeUiItem *item) {
+         psx_disc_tray_disc_count() > 1 && !psx_netplay_active() : 1;
+ }
+ static int get_value(void *ctx, const RecompRuntimeUiItem *item, int *out) {
+-    (void)ctx; (void)item; *out = s_disc; return 1;
++    (void)ctx; (void)item;
++#ifdef WWF_PROMPT5
++    if (!strcmp(item->key, "graphics.renderer")) { *out = wwf_saved_renderer(); return 1; }
++    if (!strcmp(item->key, "wwf.cheats")) { *out = wwf_cheats_session_enabled(); return 1; }
++#endif
++    *out = s_disc;
++    return 1;
+ }
+ int psx_runtime_menu_select_disc(int disc) {
+     if (!psx_runtime_menu_is_open() || disc < 1 ||
+@@ -34,6 +56,14 @@ int psx_runtime_menu_select_disc(int disc) {
+ }
+ static int set_value(void *ctx, const RecompRuntimeUiItem *item, int value) {
+     (void)ctx; (void)item;
++#ifdef WWF_PROMPT5
++    if (!strcmp(item->key, "graphics.renderer")) {
++        const int saved = wwf_save_renderer(value);
++        recomp_runtime_ui_set_status(s_ui, saved ? "Restart required." : "Could not save renderer.");
++        return saved;
++    }
++    if (!strcmp(item->key, "wwf.cheats")) { wwf_cheats_set_session_enabled(value); return 1; }
++#endif
+     return psx_runtime_menu_select_disc(value);
+ }
+ int psx_runtime_menu_insert(void) {
+@@ -65,7 +95,9 @@ void psx_runtime_menu_init(void) {
+     s_ui = NULL;
+     s_disc = 0;
+     s_fallback_enabled = 1;
++#ifndef WWF_PROMPT5
+     if (psx_disc_tray_disc_count() < 2) return;
++#endif
+     s_items[0].maximum = psx_disc_tray_disc_count();
+     RecompRuntimeUiConfig config = {0};
+     config.title = "Game menu";
+diff --git a/runtime/src/video_telemetry.cpp b/runtime/src/video_telemetry.cpp
+index 4f97b468..48416a27 100644
+--- a/runtime/src/video_telemetry.cpp
++++ b/runtime/src/video_telemetry.cpp
+@@ -91,6 +91,10 @@ extern "C" void psx_video_telemetry_cadence(int window_ms, int reset, PsxPresent
+             ++out->hitches;
+     out->span_ms = sum / 1000.0;
+     out->fps = sum ? k * 1e6 / static_cast<double>(sum) : 0;
++    const unsigned slow_count = (k + 99) / 100;
++    uint64_t slow_sum = 0;
++    for (unsigned i = k - slow_count; i < k; ++i) slow_sum += values[i];
++    out->one_percent_low_fps = slow_sum ? slow_count * 1e6 / static_cast<double>(slow_sum) : 0;
+ }
+ 
+ extern "C" int psx_video_telemetry_cadence_json(int window_ms, int reset, char *out, int capacity) {
+@@ -98,8 +102,8 @@ extern "C" int psx_video_telemetry_cadence_json(int window_ms, int reset, char *
+     psx_video_telemetry_cadence(window_ms, reset, &r);
+     return std::snprintf(out, capacity,
+         "\"valid\":%s,\"measurement\":\"host_api_completion\",\"swaps\":%u,\"span_ms\":%.1f,"
+-        "\"fps\":%.2f,\"mean_us\":%u,\"p50_us\":%u,\"p95_us\":%u,\"p99_us\":%u,\"max_us\":%u,\"hitches\":%u",
+-        r.valid ? "true" : "false", r.count, r.span_ms, r.fps, r.mean_us,
++        "\"fps\":%.2f,\"one_percent_low_fps\":%.2f,\"mean_us\":%u,\"p50_us\":%u,\"p95_us\":%u,\"p99_us\":%u,\"max_us\":%u,\"hitches\":%u",
++        r.valid ? "true" : "false", r.count, r.span_ms, r.fps, r.one_percent_low_fps, r.mean_us,
+         r.p50_us, r.p95_us, r.p99_us, r.max_us, r.hitches);
+ }
+ 

@@ -1,0 +1,43 @@
+format_version = 11
+id = "wwfwarzone.presentation.frame-rate"
+version = "1.0.0"
+name = "Frame Rate"
+description = "Controls the OpenGL presentation rate. Turn off to use Original PS1."
+resolver = "declarative"
+save_compatibility = "shared"
+
+[[target]]
+game_id = "SLUS-00495"
+
+[[feature]]
+id = "frame-rate"
+name = "Frame Rate"
+description = "60 and 120 FPS blend game frames. Unlocked repeats the latest game frame without a presentation cap."
+group = "Visual"
+default_enabled = false
+quick = true
+vsync = "off"
+
+[[option]]
+feature = "frame-rate"
+id = "mode"
+label = "Presentation mode"
+type = "choice"
+default = "60"
+
+[[option.choice]]
+value = "60"
+label = "Smooth 60 FPS (interpolated)"
+
+[[option.choice]]
+value = "120"
+label = "Smooth 120 FPS (interpolated)"
+
+[[option.choice]]
+value = "unlocked"
+label = "Unlocked (repeat frames)"
+
+[[plugin]]
+feature = "frame-rate"
+id = "wwfwarzone.frame-rate"
+netplay = "host_only"

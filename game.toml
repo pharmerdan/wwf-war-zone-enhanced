@@ -1,0 +1,63 @@
+# Autofilled by tools/new_project_layout/probe_disc.py from your legal dump.
+# Review before shipping. Runtime quirks / overlay seeds still need hand work.
+
+[game]
+name = "WWF War Zone Enhanced"
+id = "SLUS-00495"
+disc_crc = "0xC8D3CBA1"
+players = 4
+exe = "disc/SLUS_004.95"
+# The launcher or --disc supplies the path to the original CUE.
+load_address = "0x80010000"
+entry_pc = "0x800441B8"
+text_size = "0x000B5000"
+stack_base = "0x801FFFF0"
+
+# Digests are for data Track 01 (first BINARY FILE / TRACK 01).
+[prepare_disc]
+out_dir = "disc"
+bin_name = "WWF War Zone (USA) (Rev 1) (Track 1).bin"
+cue_name = "WWF War Zone (USA) (Rev 1).cue"
+boot_exe = "SLUS_004.95"
+known_sizes = [655514160]
+known_md5 = [
+  "079eb92dc140978722335d7209e2506a",
+]
+known_sha1 = [
+  "f22bb78d8cc6e2313852764b55fd0c195e6220ce",
+]
+known_crc32 = [
+  "c8d3cba1",
+]
+
+[recompiler]
+seeds = "seeds/ghidra_funcs.txt"
+out_dir = "generated"
+strict = true
+
+[runtime]
+window_title = "WWF War Zone Enhanced"
+memcard_dir = "saves"
+overlay_cache = true
+
+[video]
+renderer = "opengl"
+offer_vulkan = true
+aspect_ratio = "4:3"
+internal_resolution = "1x"
+
+[widescreen]
+clear_reveal = true
+
+[launcher]
+quick_controls = true
+
+[controller]
+default_mode = "digital"
+
+# Online mount gate: digests + track count + optional TOC fingerprint
+# (see docs/NETPLAY.md).
+[netplay]
+require_cue = true
+required_tracks = 2
+required_disc_fp = "9107aa6df8e1be836110a16480dd14baba5d8a91c2d7a407c7c8d7deedd61d96"

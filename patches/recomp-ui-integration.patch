@@ -1,0 +1,492 @@
+diff --git a/src/common/backends/imgui/launcher_imgui.cpp b/src/common/backends/imgui/launcher_imgui.cpp
+index 994564c..ae05fcc 100644
+--- a/src/common/backends/imgui/launcher_imgui.cpp
++++ b/src/common/backends/imgui/launcher_imgui.cpp
+@@ -37,6 +37,9 @@
+ #include "launcher_sdlcompat.h"   // pulls the right SDL header + event shim
+ 
+ #include "imgui.h"
++#ifdef WWF_PROMPT5
++#include "prompt5.h"
++#endif
+ #include "launcher_nav.h"
+ #include "launcher_mod_button.h"
+ #if defined(LNG_SDL3)
+@@ -4315,10 +4318,21 @@ void draw_display_controls(LauncherModel* m, const LauncherTheme& th) {
+          * hosts that supply their own (Auto / D3D11 / D3D9 / OpenGL /
+          * Software), and reaching the last one by clicking through the other
+          * four is not a choice a player should have to count out. */
+-        const float rw = settings_fit_w("Renderer", th, settings_widest_text(
++#ifdef WWF_PROMPT5
++        constexpr const char* renderer_label = "Rendering Backend";
++#else
++        constexpr const char* renderer_label = "Renderer";
++#endif
++        const float rw = settings_fit_w(renderer_label, th, settings_widest_text(
+             launcher_model_renderer_count(m),
+             [&](int i) { return launcher_model_renderer_label_at(m, i); }), true);
+-        row_label_right("Renderer", th, rw);
++        row_label_right(renderer_label, th, rw);
++#ifdef WWF_PROMPT5
++        if (ImGui::IsItemHovered()) {
++            ImGui::SetTooltip("Switches on the next game start. Vulkan supports up to 4x. "
++                              "OpenGL supports interpolation and custom CRT shaders.");
++        }
++#endif
+         ImGui::SetNextItemWidth(rw);
+         if (ImGui::BeginCombo("##renderer",
+                               ui_text(launcher_model_renderer_label(m)))) {
+@@ -5185,6 +5199,10 @@ void draw_hotkeys_controls(LauncherModel* m, const LauncherTheme& th) {
+     // Likewise a host capability: only a host that reopens this launcher
+     // mid-game has anything to bind.
+     if (m->has_open_launcher_hotkey) mask |= 1u << LNG_HK_OPEN_LAUNCHER;
++#ifdef WWF_PROMPT5
++    mask |= (1u << LNG_HK_OPEN_LAUNCHER) | (1u << LNG_HK_GRAPHICS_COMPARE) |
++            (1u << LNG_HK_SCREENSHOT);
++#endif
+     // Same responsive grid treatment as the bindings list.
+     const float cell_w = px(280.0f);
+     int cols = (int)(ImGui::GetContentRegionAvail().x / cell_w);
+@@ -14644,7 +14662,12 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
+         const float right = ImGui::GetWindowContentRegionMax().x;
+         const float y = hdr_top + px(6.0f);
+         if (m->view == LNG_VIEW_DASHBOARD) {
+-            const int count = 1 + (m->mods ? 1 : 0) +
++#ifdef WWF_PROMPT5
++            const int cheat_buttons = 1;
++#else
++            const int cheat_buttons = 0;
++#endif
++            const int count = 1 + cheat_buttons + (m->mods ? 1 : 0) +
+                               (m->has_assist_tools ? 1 : 0) +
+                               ((m->credits_text && m->credits_text[0]) ? 1 : 0);
+             const float w = px(110.0f);
+@@ -14652,6 +14675,21 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
+             ImGui::SetCursorPos(ImVec2(right - total, y));
+             if (ImGui::Button(ui_text("Settings"), ImVec2(w, px(34))))
+                 launcher_model_set_view(m, LNG_VIEW_SETTINGS);
++#ifdef WWF_PROMPT5
++            ImGui::SameLine(0, gap);
++            if (ImGui::Button("Cheats", ImVec2(w, px(34)))) ImGui::OpenPopup("War Zone Cheats");
++            const ImVec2 display = ImGui::GetIO().DisplaySize;
++            ImGui::SetNextWindowSize(ImVec2(std::min(px(620), display.x * .92f),
++                                           std::min(px(750), display.y * .92f)), ImGuiCond_Appearing);
++            ImGui::PushStyleColor(ImGuiCol_TitleBgActive, col(th.accent_dim));
++            ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg, ImVec4(0, 0, 0, .68f));
++            if (ImGui::BeginPopupModal("War Zone Cheats")) {
++                if (ImGui::Button("Close")) ImGui::CloseCurrentPopup();
++                wwf_cheats_draw();
++                ImGui::EndPopup();
++            }
++            ImGui::PopStyleColor(2);
++#endif
+             if (m->mods) {
+                 ImGui::SameLine(0, gap);
+                 if (rui_mods_button(launcher_model_can_open_mods(m),
+diff --git a/src/common/launcher_binds.c b/src/common/launcher_binds.c
+index 336adee..4e3914d 100644
+--- a/src/common/launcher_binds.c
++++ b/src/common/launcher_binds.c
+@@ -223,16 +223,28 @@ static const char* kHotkeyKey[] = {
+     "WindowBigger", "WindowSmaller", "VolumeUp", "VolumeDown",
+     "DisplayPerf", "ToggleRenderer",
+     "SolarBrighter", "SolarDimmer", "SolarLive",
+-    "Rewind", "SaveStateMenu", "OpenLauncher", "TurboToggle", "QuickSave", "QuickLoad"
++    "Rewind", "SaveStateMenu", "OpenLauncher", "TurboToggle", "QuickSave", "QuickLoad",
++#ifdef WWF_PROMPT5
++    "GraphicsCompare", "Screenshot",
++#endif
+ };
+ // Built-in defaults (shown when config.ini has no line; "" = unbound).
+ static const char* kHotkeyDef[] = {
+     "Alt+Return", "Ctrl+R", "Shift+P", "P", "Tab",
+     /* WindowBigger/Smaller unbound; VolumeUp/Down default keypad +/-
+      * (psxrecomp host_keymap reads these from [KeyMap]). */
+-    "", "", "Keypad +", "Keypad -", "F", "R",
++    "", "", "Keypad +", "Keypad -",
++#ifdef WWF_PROMPT5
++    "F3", "R",
++#else
++    "F", "R",
++#endif
+     "", "", "",
+-    "F8", "F7", "Ctrl+L", "F9", "F5", "Shift+F5"
++#ifdef WWF_PROMPT5
++    "F8", "F7", "F1", "F9", "F5", "Shift+F5", "F2", "F12",
++#else
++    "F8", "F7", "Ctrl+L", "F9", "F5", "Shift+F5",
++#endif
+ };
+ /* Sized by their initializers, so a hotkey added to LngHotkey without a key
+  * and a default here fails the build instead of reading a NULL. */
+diff --git a/src/common/launcher_model.c b/src/common/launcher_model.c
+index b06b913..48ae8f7 100644
+--- a/src/common/launcher_model.c
++++ b/src/common/launcher_model.c
+@@ -53,8 +53,16 @@ static const char* kHotkeyNames[] = {
+     "Window bigger", "Window smaller", "Volume up", "Volume down",
+     "FPS readout", "Toggle renderer",
+     "Solar level up", "Solar level down", "Resume live solar",
+-    "Rewind", "Save states menu", "Open launcher", "Fast-forward toggle",
+-    "Quick save", "Quick load"
++    "Rewind", "Save states menu",
++#ifdef WWF_PROMPT5
++    "In-game settings",
++#else
++    "Open launcher",
++#endif
++    "Fast-forward toggle", "Quick save", "Quick load",
++#ifdef WWF_PROMPT5
++    "Compare graphics", "Screenshot",
++#endif
+ };
+ typedef char kHotkeyNames_covers_every_hotkey[
+     (sizeof(kHotkeyNames) / sizeof(kHotkeyNames[0]) == LNG_HK_COUNT) ? 1 : -1];
+diff --git a/src/common/launcher_model.h b/src/common/launcher_model.h
+index 4a81246..f62cc76 100644
+--- a/src/common/launcher_model.h
++++ b/src/common/launcher_model.h
+@@ -133,6 +133,10 @@ typedef enum {
+     LNG_HK_TURBO_TOGGLE, /* PSX press-to-latch fast-forward → [KeyMap] TurboToggle */
+     LNG_HK_QUICK_SAVE,
+     LNG_HK_QUICK_LOAD,
++#ifdef WWF_PROMPT5
++    LNG_HK_GRAPHICS_COMPARE,
++    LNG_HK_SCREENSHOT,
++#endif
+     LNG_HK_COUNT
+ } LngHotkey;
+ 
+diff --git a/src/common/launcher_theme.h b/src/common/launcher_theme.h
+index 87d2cfd..9690493 100644
+--- a/src/common/launcher_theme.h
++++ b/src/common/launcher_theme.h
+@@ -106,6 +106,21 @@ static inline LauncherTheme launcher_theme_psx(void) {
+     t.text_muted      = lng_rgba(0.494f, 0.541f, 0.639f, 1.0f); // #7E8AA3
+     /* good/warn keep their semantic colors; focus stays cyan (reads clearly on blue). */
+     t.scanlines       = 0;                       // flat, no CRT scanlines
++#ifdef WWF_PROMPT5
++    t.background      = lng_rgba(.043f, .045f, .054f, 1.0f);
++    t.background2     = lng_rgba(.095f, .098f, .113f, 1.0f);
++    t.panel           = lng_rgba(.075f, .078f, .092f, 1.0f);
++    t.panel_hovered   = lng_rgba(.128f, .130f, .152f, 1.0f);
++    t.control         = lng_rgba(.151f, .154f, .177f, 1.0f);
++    t.control_hovered = lng_rgba(.211f, .215f, .245f, 1.0f);
++    t.border          = lng_rgba(.265f, .270f, .304f, 1.0f);
++    t.accent          = lng_rgba(.87f, .19f, .23f, 1.0f);
++    t.accent_dim      = lng_rgba(.49f, .064f, .097f, 1.0f);
++    t.accent2         = lng_rgba(.99f, .45f, .45f, 1.0f);
++    t.focus_ring      = lng_rgba(1.0f, .73f, .50f, 1.0f);
++    t.radius_sm       = 3.0f;
++    t.radius_lg       = 5.0f;
++#endif
+     return t;
+ }
+ 
+diff --git a/src/consoles/psx/psx_menu_provider.cpp b/src/consoles/psx/psx_menu_provider.cpp
+index 82955fa..e279c37 100644
+--- a/src/consoles/psx/psx_menu_provider.cpp
++++ b/src/consoles/psx/psx_menu_provider.cpp
+@@ -19,6 +19,10 @@
+ #include <cstdio>
+ #include <cstring>
+ 
++#ifdef WWF_PROMPT5
++extern "C" int wwf_saved_renderer();
++#endif
++
+ namespace rui_psx {
+ namespace {
+ 
+@@ -41,13 +45,23 @@ const char* const kVsync[] = {"Off", "On", "Adaptive", "VRR"};
+ const int kVsyncValues[] = {0, 1, -1, 2};
+ int g_renderers = 2;
+ bool g_vsync_overridden = false;
++#ifdef WWF_PROMPT5
++const char kFrameRatePackage[] = "wwfwarzone.presentation.frame-rate";
++const char kFrameRateFeature[] = "frame-rate";
++const char* const kFrameRateLabels[] = {"Original PS1", "Smooth 60 FPS", "Smooth 120 FPS", "Unlocked"};
++const char* const kFrameRateOptions[] = {"", "60", "120", "unlocked"};
++int g_frame_rate_choice = 0;
++#endif
+ enum { RENDERER, RENDER_THREAD, PRESENT_THREAD,
+ #ifdef PSX_HOST_VIDEO_HAS_VSYNC
+        VSYNC,
++#endif
++#ifdef WWF_PROMPT5
++       FRAME_RATE, CHEATS,
+ #endif
+        DISC, INSERT };
+ RecompRuntimeUiItem g_extra[] = {
+-    {"graphics.renderer", "Graphics", "Renderer", "Applies with a restart when the menu closes.",
++    {"graphics.renderer", "Graphics", "Rendering Backend", "Restart required. Your current match can continue.",
+      RECOMP_RUNTIME_UI_CHOICE, 0, 1, 1, kRenderers, 2, kRendererValues},
+     {"graphics.render_thread", "Graphics", "Render thread",
+      "Use a second CPU thread for OpenGL; restarts when this menu closes.",
+@@ -58,6 +72,13 @@ RecompRuntimeUiItem g_extra[] = {
+ #ifdef PSX_HOST_VIDEO_HAS_VSYNC
+     {"graphics.vsync", "Graphics", "VSync", "Driver synchronization and variable-refresh presentation.",
+      RECOMP_RUNTIME_UI_CHOICE, 0, 2, 1, kVsync, 3, kVsyncValues},
++#endif
++#ifdef WWF_PROMPT5
++    {"wwf.presentation", "Graphics", "Presentation rate",
++     "Restart required. Smooth modes interpolate with original gameplay timing.",
++     RECOMP_RUNTIME_UI_CHOICE, 0, 3, 1, kFrameRateLabels, 4, nullptr},
++    {"wwf.cheats", "Cheats", "Built-in cheats and GameShark", "Edit cheats and profiles for offline play.",
++     RECOMP_RUNTIME_UI_ACTION, 0, 0, 0, nullptr, 0, nullptr},
+ #endif
+     {"media.disc", "Disc", "Selected disc", "Choose a disc, then Insert disc and resume.",
+      RECOMP_RUNTIME_UI_INT, 1, 1, 1, nullptr, 0, nullptr},
+@@ -69,6 +90,30 @@ bool is(const RecompRuntimeUiItem *item, const char *key) { return item && item-
+ int disc_count() { return g_host && g_host->disc_count ? g_host->disc_count() : 0; }
+ bool netplay() { return g_host && g_host->netplay_active && g_host->netplay_active(); }
+ 
++#ifdef WWF_PROMPT5
++int saved_frame_rate() {
++    RecompLauncherCGameInfo game{};
++    if (!g_host->launcher_game_info) return 0;
++    g_host->launcher_game_info(&game);
++    const auto* mods = game.mods;
++    if (!mods || !mods->feature_count || !mods->feature_get || !mods->feature_option_get)
++        return 0;
++    for (int i = 0, count = mods->feature_count(mods->ctx); i < count; ++i) {
++        RecompLauncherCModFeature feature{};
++        if (!mods->feature_get(mods->ctx, i, &feature) || !feature.enabled ||
++            std::strcmp(feature.package_id, kFrameRatePackage) || std::strcmp(feature.id, kFrameRateFeature))
++            continue;
++        RecompLauncherCModOption option{};
++        if (mods->feature_option_get(mods->ctx, kFrameRatePackage, kFrameRateFeature, 0, &option)) {
++            for (int choice = 1; choice < 4; ++choice)
++                if (!std::strcmp(option.value, kFrameRateOptions[choice])) return choice;
++        }
++        return 1;
++    }
++    return 0;
++}
++#endif
++
+ void status(const char *text) {
+     std::snprintf(g_status, sizeof g_status, "%s", text);
+     recomp_runtime_ui_set_status(g_ui, g_status);
+@@ -82,7 +127,7 @@ void apply_video() {
+         return;  // never relaunch during netplay
+     }
+     g_restart = bits & (PSX_VIDEO_RESTART_RENDERER | PSX_VIDEO_RESTART_RESOLUTION | PSX_VIDEO_RESTART_THREADS);
+-    if (g_restart) status("Applies with a quick restart when you close the menu");
++    if (g_restart) status("Restart required. Continue this match or restart when ready.");
+ }
+ 
+ int cb_get(void *, const RecompRuntimeUiItem *item, int *out) {
+@@ -90,6 +135,9 @@ int cb_get(void *, const RecompRuntimeUiItem *item, int *out) {
+     else if (is(item, "graphics.renderer")) *out = g_video.renderer;
+     else if (is(item, "graphics.render_thread")) *out = g_video.render_thread;
+     else if (is(item, "graphics.present_thread")) *out = g_video.present_thread;
++#ifdef WWF_PROMPT5
++    else if (is(item, "wwf.presentation")) *out = g_frame_rate_choice;
++#endif
+ #ifdef PSX_HOST_VIDEO_HAS_VSYNC
+     else if (is(item, "graphics.vsync")) *out = g_video.vsync;
+ #endif
+@@ -100,6 +148,16 @@ int cb_get(void *, const RecompRuntimeUiItem *item, int *out) {
+ }
+ 
+ int cb_set(void *, const RecompRuntimeUiItem *item, int v) {
++#ifdef WWF_PROMPT5
++    if (is(item, "wwf.presentation")) {
++        if (!g_host || !g_host->mod_set || netplay() || v < 0 || v >= 4) return 0;
++        g_host->mod_set(kFrameRatePackage, kFrameRateFeature, nullptr, v ? "true" : "false");
++        if (v) g_host->mod_set(kFrameRatePackage, kFrameRateFeature, "mode", kFrameRateOptions[v]);
++        g_frame_rate_choice = v;
++        status("Presentation rate saved. Restart the game to apply it.");
++        return 1;
++    }
++#endif
+     if (is(item, RECOMP_RUNTIME_UI_KEY_FULLSCREEN)) g_video.fullscreen = v;
+     else if (is(item, "graphics.renderer")) {
+         if (v < 0 || v >= g_renderers) return 0;
+@@ -133,6 +191,9 @@ void close_menu() { recomp_runtime_ui_close(g_ui); }
+ 
+ int cb_action(void *, const RecompRuntimeUiItem *item) {
+     if (!g_host) return 0;
++#ifdef WWF_PROMPT5
++    if (is(item, "wwf.cheats")) { cheats_screen(true); return 0; }
++#endif
+     if (is(item, RECOMP_RUNTIME_UI_KEY_RESUME)) {
+         close_menu();
+     } else if (is(item, RECOMP_RUNTIME_UI_KEY_RETURN_TO_LAUNCHER)) {
+@@ -153,6 +214,9 @@ int cb_action(void *, const RecompRuntimeUiItem *item) {
+ }
+ 
+ int cb_enabled(void *, const RecompRuntimeUiItem *item) {
++#ifdef WWF_PROMPT5
++    if (is(item, "wwf.presentation")) return g_video.renderer == 1 && !netplay();
++#endif
+     if (is(item, "graphics.render_thread")) return g_video.renderer == 1;
+     if (is(item, "graphics.present_thread")) return g_video.renderer == 1 && g_video.render_thread;
+     if (is(item, "graphics.vsync")) return !g_vsync_overridden;
+@@ -168,6 +232,10 @@ void cb_visibility(void *, int open) {
+         recomp_runtime_ui_enter_section(g_ui, 0);
+         recomp_runtime_ui_leave_section(g_ui);
+         if (g_host->video_get) g_host->video_get(&g_video);
++#ifdef WWF_PROMPT5
++        g_video.renderer = wwf_saved_renderer();
++        g_frame_rate_choice = saved_frame_rate();
++#endif
+         g_restart = 0;
+         const int mounted = g_host->disc_mounted ? g_host->disc_mounted() : 0;
+         g_disc = mounted > 0 ? mounted : 1;
+@@ -179,12 +247,17 @@ void cb_visibility(void *, int open) {
+             if (!g_paused) status("Online: the game keeps running");
+         }
+     } else {
++#ifdef WWF_PROMPT5
++        cheats_screen(false);
++#endif
+         if (g_paused && g_host->set_paused) g_host->set_paused(0);
+         g_paused = false;
++#ifndef WWF_PROMPT5
+         if (g_restart) {
+             g_restart = 0;
+             g_host->request_exit(PSX_MENU_EXIT_RELAUNCH);
+         }
++#endif
+     }
+ }
+ 
+diff --git a/src/consoles/psx/psx_menu_provider_imgui.cpp b/src/consoles/psx/psx_menu_provider_imgui.cpp
+index cbcf214..9d8f33e 100644
+--- a/src/consoles/psx/psx_menu_provider_imgui.cpp
++++ b/src/consoles/psx/psx_menu_provider_imgui.cpp
+@@ -12,6 +12,11 @@
+ 
+ #include "imgui.h"
+ #include "imgui_impl_opengl3.h"
++#ifdef WWF_PROMPT5
++#include "host_keymap.h"
++#include "imgui_impl_sdl3.h"
++#include "prompt5.h"
++#endif
+ 
+ #if defined(LNG_SDL3)
+ #include <SDL3/SDL.h>
+@@ -29,6 +34,10 @@ ImGuiContext *g_ctx = nullptr;   // GL thread
+ bool g_gl_ready = false;
+ uint64_t g_last_ns = 0;
+ unsigned g_pad_held = 0;         // main thread
++#ifdef WWF_PROMPT5
++bool g_cheats = false;
++bool g_platform_ready = false;
++#endif
+ 
+ #if defined(LNG_SDL3)
+ constexpr unsigned kBack = 1u << SDL_GAMEPAD_BUTTON_BACK;
+@@ -49,6 +58,10 @@ int key_input(int key) {
+ 
+ }  // namespace
+ 
++#ifdef WWF_PROMPT5
++void cheats_screen(bool open) { g_cheats = open; }
++#endif
++
+ int sdl_event(const void *p) {
+     if (!p) return 0;
+     const SDL_Event &e = *static_cast<const SDL_Event *>(p);
+@@ -59,12 +72,44 @@ int sdl_event(const void *p) {
+ #if defined(LNG_SDL3)
+     if (e.type == SDL_EVENT_KEY_DOWN) {
+         const SDL_Keycode k = e.key.key;
++#ifdef WWF_PROMPT5
++        if (!e.key.repeat && host_keymap_match_event(
++                HOST_KEYMAP_OPEN_LAUNCHER, k, e.key.scancode, e.key.mod)) {
++#else
+         const bool ctrl = (e.key.mod & SDL_KMOD_CTRL) != 0;
+         if (!e.key.repeat && (k == SDLK_F10 || (ctrl && k == SDLK_L))) {
++#endif
+             input(RECOMP_RUNTIME_UI_INPUT_TOGGLE);
+             return 1;
+         }
+         if (!open) return 0;
++#ifdef WWF_PROMPT5
++        if (g_cheats && !e.key.repeat && k == SDLK_ESCAPE) {
++            cheats_screen(false);
++            return 1;
++        }
++#endif
++    }
++#ifdef WWF_PROMPT5
++    if (open && g_cheats) {
++        if (g_platform_ready) {
++            ImGuiContext *before = ImGui::GetCurrentContext();
++            ImGui::SetCurrentContext(g_ctx);
++            ImGui_ImplSDL3_ProcessEvent(&e);
++            ImGui::SetCurrentContext(before);
++        }
++        switch (e.type) {
++        case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP: case SDL_EVENT_TEXT_INPUT:
++        case SDL_EVENT_GAMEPAD_BUTTON_DOWN: case SDL_EVENT_GAMEPAD_BUTTON_UP:
++        case SDL_EVENT_GAMEPAD_AXIS_MOTION: case SDL_EVENT_MOUSE_MOTION:
++        case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP:
++        case SDL_EVENT_MOUSE_WHEEL: return 1;
++        default: return 0;
++        }
++    }
++#endif
++    if (e.type == SDL_EVENT_KEY_DOWN && open) {
++        const SDL_Keycode k = e.key.key;
+         const int in = key_input((int)k);
+         if (in >= 0) recomp_runtime_ui_handle_input(ui, (RecompRuntimeUiInput)in, 1, e.key.repeat ? 1 : 0);
+         return 1;
+@@ -133,7 +178,28 @@ void draw(int w, int h) {
+         ? (float)((double)(now - g_last_ns) / (double)frequency) : 1.0f / 60.0f;
+     g_last_ns = now;
+     ImGui_ImplOpenGL3_NewFrame();
++#ifdef WWF_PROMPT5
++    if (g_cheats) {
++        if (!g_platform_ready) {
++            if (auto *window = SDL_GL_GetCurrentWindow())
++                g_platform_ready = ImGui_ImplSDL3_InitForOpenGL(window, SDL_GL_GetCurrentContext());
++        }
++        io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
++        if (g_platform_ready) ImGui_ImplSDL3_NewFrame();
++    }
++#endif
+     ImGui::NewFrame();
++#ifdef WWF_PROMPT5
++    if (g_cheats) {
++        ImGui::SetNextWindowPos(ImVec2(w * .5f, h * .5f), ImGuiCond_Always, ImVec2(.5f, .5f));
++        ImGui::SetNextWindowSize(ImVec2(w * .8f, h * .9f), ImGuiCond_Always);
++        ImGui::SetNextWindowBgAlpha(.97f);
++        ImGui::Begin("War Zone Cheats", nullptr, ImGuiWindowFlags_NoCollapse);
++        if (ImGui::Button("Back to settings")) cheats_screen(false);
++        wwf_cheats_draw();
++        ImGui::End();
++    } else
++#endif
+     recomp_runtime_ui_render_imgui(ui);
+     ImGui::Render();
+     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+@@ -145,6 +211,11 @@ void release_gl() {
+     if (!g_ctx) return;
+     ImGuiContext *prev = ImGui::GetCurrentContext();
+     ImGui::SetCurrentContext(g_ctx);
++#ifdef WWF_PROMPT5
++    if (g_platform_ready) ImGui_ImplSDL3_Shutdown();
++    g_platform_ready = false;
++    g_cheats = false;
++#endif
+     if (g_gl_ready) ImGui_ImplOpenGL3_Shutdown();
+     ImGui::DestroyContext(g_ctx);
+     ImGui::SetCurrentContext(prev == g_ctx ? nullptr : prev);
+diff --git a/src/consoles/psx/psx_menu_provider_internal.h b/src/consoles/psx/psx_menu_provider_internal.h
+index 9b06bb4..e047e3c 100644
+--- a/src/consoles/psx/psx_menu_provider_internal.h
++++ b/src/consoles/psx/psx_menu_provider_internal.h
+@@ -19,5 +19,8 @@ void input(int recomp_runtime_ui_input);  // caller holds lock()
+ int  sdl_event(const void *sdl_event);      // main thread
+ void draw(int framebuffer_w, int framebuffer_h);  // GL thread
+ void release_gl();                          // detach, GL current
++#ifdef WWF_PROMPT5
++void cheats_screen(bool open);
++#endif
+ 
+ }  // namespace rui_psx

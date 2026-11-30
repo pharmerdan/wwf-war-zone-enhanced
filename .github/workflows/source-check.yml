@@ -1,0 +1,15 @@
+name: Source checks
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  cheats:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Build component checks without game data
+        run: c++ -std=c++17 -O2 -Isrc tests/gameshark_test.cpp src/gameshark.cpp src/cheat_profiles.cpp src/war_zone_cheats.cpp -o cheats-tests
+      - name: Check parser, profiles and player cheat independence
+        run: ./cheats-tests
