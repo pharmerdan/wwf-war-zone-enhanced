@@ -31,6 +31,6 @@ See [BUILDING.md](BUILDING.md) for setup and build instructions. The repository 
 
 ## Credits and licences
 
-Built on [PSXRecomp](https://github.com/RetroPorting/PSXRecomp) and recomp-ui, with OpenBIOS included. See [LICENSES.md](LICENSES.md) for component licences and acknowledgements.
+Built on [PSXRecomp](https://github.com/RetroPortingToolKit/psxrecomp) and recomp-ui, with OpenBIOS included. See [LICENSES.md](LICENSES.md) for component licences and acknowledgements.
 
 This is an unofficial fan project, unaffiliated with the game or platform rights holders. Component licences do not grant rights to the original game code, assets or trademarks.
